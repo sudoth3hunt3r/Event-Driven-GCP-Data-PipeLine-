@@ -1,0 +1,5 @@
+{
+  "note": "Sanitized placeholder for IAM policy export. Original principals, project identifiers, and organization-specific bindings removed.",
+  "sanitized": true,
+  "kept_for_structure_only": true
+}

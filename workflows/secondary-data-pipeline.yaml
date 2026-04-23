@@ -1,0 +1,344 @@
+main:
+  params: [event]
+  steps:
+
+    - init:
+        assign:
+          - project: "example-data-platform-dev"
+          - raw_dataset: "raw_dataset"
+          - curated_dataset_v2: "curated_dataset_v2"
+          - analytics_dataset_v2: "analytics_dataset_v2"
+          - bucket: ${event.data.bucket}
+          - file_path: ${event.data.name}
+          - gcs_uri: ${"gs://" + bucket + "/" + file_path}
+          - file_parts: ${text.split(file_path, "/")}
+          - folder_name: ${file_parts[0]}
+          - file_name: ${file_parts[len(file_parts)-1]}
+
+    - validate_path:
+        switch:
+          - condition: ${len(file_parts) < 2}
+            raise: '${"Invalid object path. Expected folder/file structure, got: " + file_path}'
+          - condition: ${text.match_regex(file_name, ".*/$")}
+            return: "Ignoring folder placeholder object"
+
+    - map_source:
+        switch:
+          - condition: ${folder_name == "source_a"}
+            assign:
+              - source: "source_a"
+          - condition: ${folder_name == "source_b"}
+            assign:
+              - source: "source_b"
+          - condition: ${folder_name == "source_c"}
+            assign:
+              - source: "source_c"
+          - condition: ${folder_name == "source_d"}
+            assign:
+              - source: "source_d"
+          - condition: ${folder_name == "source_e"}
+            assign:
+              - source: "source_e"
+          - condition: true
+            raise: '${"Unsupported folder name: " + folder_name}'
+
+    - load_to_raw_table:
+        call: http.post
+        args:
+          url: ${"https://bigquery.googleapis.com/bigquery/v2/projects/" + project + "/jobs"}
+          auth:
+            type: OAuth2
+          body:
+            configuration:
+              load:
+                destinationTable:
+                  projectId: ${project}
+                  datasetId: ${raw_dataset}
+                  tableId: ${source + "_raw"}
+                sourceUris:
+                  - ${gcs_uri}
+                sourceFormat: "NEWLINE_DELIMITED_JSON"
+                autodetect: true
+                writeDisposition: "WRITE_APPEND"
+        result: load_response
+
+    - wait_for_load_job:
+        steps:
+          - get_load_job:
+              call: http.get
+              args:
+                url: ${load_response.body.selfLink}
+                auth:
+                  type: OAuth2
+              result: load_job_status
+
+          - check_load_status:
+              switch:
+                - condition: ${load_job_status.body.status.state == "DONE"}
+                  next: check_load_errors
+              next: sleep_then_retry_load
+
+          - sleep_then_retry_load:
+              call: sys.sleep
+              args:
+                seconds: 5
+              next: get_load_job
+
+          - check_load_errors:
+              switch:
+                - condition: ${"errorResult" in load_job_status.body.status}
+                  raise: '${load_job_status.body.status.errorResult.message}'
+
+    - transform_to_curated_v2:
+        call: http.post
+        args:
+          url: ${"https://bigquery.googleapis.com/bigquery/v2/projects/" + project + "/jobs"}
+          auth:
+            type: OAuth2
+          body:
+            configuration:
+              query:
+                useLegacySql: false
+                query: >
+                  DECLARE union_sql STRING;
+                  DECLARE erp_valid BOOL;
+
+                  SET union_sql = (
+                    WITH valid_tables AS (
+                      SELECT table_name
+                      FROM `example-data-platform-dev.raw_dataset.INFORMATION_SCHEMA.COLUMNS`
+                      WHERE table_name IN (
+                        'source_d_raw',
+                        'source_c_raw',
+                        'source_b_raw',
+                        'source_e_raw'
+                      )
+                      GROUP BY table_name
+                      HAVING COUNTIF(column_name = 'order_id') > 0
+                         AND COUNTIF(column_name = 'order_ts') > 0
+                         AND COUNTIF(column_name = 'channel') > 0
+                         AND COUNTIF(column_name = 'sku_id') > 0
+                         AND COUNTIF(column_name = 'qty') > 0
+                         AND COUNTIF(column_name = 'unit_price') > 0
+                         AND COUNTIF(column_name = 'customer_tier') > 0
+                         AND COUNTIF(column_name = 'zone') > 0
+                         AND COUNTIF(column_name = 'return_flag') > 0
+                    )
+                    SELECT STRING_AGG(select_sql, ' UNION ALL ')
+                    FROM (
+                      SELECT FORMAT("""
+                        SELECT
+                          CAST(order_id AS STRING) AS order_id,
+                          DATE(order_ts) AS order_date,
+                          TIMESTAMP(order_ts) AS order_ts,
+                          CAST(qty AS INT64) AS qty,
+                          ROUND(CAST(unit_price AS FLOAT64), 2) AS unit_price,
+                          ROUND(CAST(unit_price AS FLOAT64), 2) AS unit_price_lkr,
+                          ROUND(CAST(qty AS FLOAT64) * CAST(unit_price AS FLOAT64), 2) AS line_total_lkr,
+                          LOWER(CAST(customer_tier AS STRING)) AS customer_tier,
+                          LOWER(CAST(zone AS STRING)) AS zone,
+                          COALESCE(CAST(return_flag AS BOOL), FALSE) AS is_returned,
+                          CAST(return_flag AS STRING) AS return_flag,
+                          CAST(channel AS STRING) AS channel,
+                          CAST(sku_id AS STRING) AS sku_id
+                        FROM `%s.%s.%s`
+                        WHERE order_id IS NOT NULL
+                          AND SAFE_CAST(qty AS INT64) > 0
+                        QUALIFY ROW_NUMBER() OVER (
+                          PARTITION BY order_id
+                          ORDER BY TIMESTAMP(order_ts) DESC
+                        ) = 1
+                      """, "example-data-platform-dev", "raw_dataset", table_name) AS select_sql
+                      FROM valid_tables
+                    )
+                  );
+
+                  SET erp_valid = EXISTS (
+                    SELECT 1
+                    FROM `example-data-platform-dev.raw_dataset.INFORMATION_SCHEMA.COLUMNS`
+                    WHERE table_name = 'source_a_raw'
+                    GROUP BY table_name
+                    HAVING COUNTIF(column_name = 'sku_id') > 0
+                       AND COUNTIF(column_name = 'production_date') > 0
+                  );
+
+                  IF union_sql IS NULL THEN
+                    EXECUTE IMMEDIATE """
+                      CREATE OR REPLACE TABLE `example-data-platform-dev.curated_dataset_v2.lineitem_curated`
+                      PARTITION BY order_date
+                      CLUSTER BY channel, sku_id
+                      AS
+                      SELECT
+                        CAST(NULL AS STRING) AS order_id,
+                        CAST(NULL AS DATE) AS order_date,
+                        CAST(NULL AS TIMESTAMP) AS order_ts,
+                        CAST(NULL AS INT64) AS qty,
+                        CAST(NULL AS FLOAT64) AS unit_price,
+                        CAST(NULL AS FLOAT64) AS unit_price_lkr,
+                        CAST(NULL AS FLOAT64) AS line_total_lkr,
+                        CAST(NULL AS STRING) AS customer_tier,
+                        CAST(NULL AS STRING) AS zone,
+                        CAST(NULL AS BOOL) AS is_returned,
+                        CAST(NULL AS STRING) AS return_flag,
+                        CAST(NULL AS DATE) AS production_date,
+                        CAST(NULL AS STRING) AS channel,
+                        CAST(NULL AS STRING) AS sku_id,
+                        CURRENT_TIMESTAMP() AS _processed_at
+                      LIMIT 0
+                    """;
+                  ELSEIF erp_valid THEN
+                    EXECUTE IMMEDIATE FORMAT("""
+                      CREATE OR REPLACE TABLE `example-data-platform-dev.curated_dataset_v2.lineitem_curated`
+                      PARTITION BY order_date
+                      CLUSTER BY channel, sku_id
+                      AS
+                      WITH orders_union AS (
+                        %s
+                      ),
+                      erp_dates AS (
+                        SELECT
+                          CAST(sku_id AS STRING) AS sku_id,
+                          DATE(production_date) AS production_date
+                        FROM `example-data-platform-dev.raw_dataset.source_a_raw`
+                      )
+                      SELECT
+                        o.order_id,
+                        o.order_date,
+                        o.order_ts,
+                        o.qty,
+                        o.unit_price,
+                        o.unit_price_lkr,
+                        o.line_total_lkr,
+                        o.customer_tier,
+                        o.zone,
+                        o.is_returned,
+                        o.return_flag,
+                        e.production_date,
+                        o.channel,
+                        o.sku_id,
+                        CURRENT_TIMESTAMP() AS _processed_at
+                      FROM orders_union o
+                      LEFT JOIN erp_dates e
+                        ON o.sku_id = e.sku_id
+                       AND o.order_date = e.production_date
+                    """, union_sql);
+                  ELSE
+                    EXECUTE IMMEDIATE FORMAT("""
+                      CREATE OR REPLACE TABLE `example-data-platform-dev.curated_dataset_v2.lineitem_curated`
+                      PARTITION BY order_date
+                      CLUSTER BY channel, sku_id
+                      AS
+                      WITH orders_union AS (
+                        %s
+                      )
+                      SELECT
+                        o.order_id,
+                        o.order_date,
+                        o.order_ts,
+                        o.qty,
+                        o.unit_price,
+                        o.unit_price_lkr,
+                        o.line_total_lkr,
+                        o.customer_tier,
+                        o.zone,
+                        o.is_returned,
+                        o.return_flag,
+                        CAST(NULL AS DATE) AS production_date,
+                        o.channel,
+                        o.sku_id,
+                        CURRENT_TIMESTAMP() AS _processed_at
+                      FROM orders_union o
+                    """, union_sql);
+                  END IF;
+        result: transform_response
+
+    - wait_for_transform_job:
+        steps:
+          - get_transform_job:
+              call: http.get
+              args:
+                url: ${transform_response.body.selfLink}
+                auth:
+                  type: OAuth2
+              result: transform_job_status
+
+          - check_transform_status:
+              switch:
+                - condition: ${transform_job_status.body.status.state == "DONE"}
+                  next: check_transform_errors
+              next: sleep_then_retry_transform
+
+          - sleep_then_retry_transform:
+              call: sys.sleep
+              args:
+                seconds: 5
+              next: get_transform_job
+
+          - check_transform_errors:
+              switch:
+                - condition: ${"errorResult" in transform_job_status.body.status}
+                  raise: '${transform_job_status.body.status.errorResult.message}'
+
+    - build_analytics_v2:
+        call: http.post
+        args:
+          url: ${"https://bigquery.googleapis.com/bigquery/v2/projects/" + project + "/jobs"}
+          auth:
+            type: OAuth2
+          body:
+            configuration:
+              query:
+                useLegacySql: false
+                query: >
+                  CREATE OR REPLACE TABLE `example-data-platform-dev.analytics_dataset_v2.lineitem_performance`
+                  PARTITION BY order_date
+                  CLUSTER BY channel, sku_id
+                  AS
+                  SELECT
+                    order_id,
+                    order_ts,
+                    qty,
+                    unit_price,
+                    unit_price_lkr,
+                    line_total_lkr,
+                    customer_tier,
+                    zone,
+                    is_returned,
+                    return_flag,
+                    production_date,
+                    order_date,
+                    channel,
+                    sku_id,
+                    _processed_at
+                  FROM `example-data-platform-dev.curated_dataset_v2.lineitem_curated`
+        result: analytics_response
+
+    - wait_for_analytics_job:
+        steps:
+          - get_analytics_job:
+              call: http.get
+              args:
+                url: ${analytics_response.body.selfLink}
+                auth:
+                  type: OAuth2
+              result: analytics_job_status
+
+          - cheanalytics_dataset_status:
+              switch:
+                - condition: ${analytics_job_status.body.status.state == "DONE"}
+                  next: cheanalytics_dataset_errors
+              next: sleep_then_retry_analytics
+
+          - sleep_then_retry_analytics:
+              call: sys.sleep
+              args:
+                seconds: 5
+              next: get_analytics_job
+
+          - cheanalytics_dataset_errors:
+              switch:
+                - condition: ${"errorResult" in analytics_job_status.body.status}
+                  raise: '${analytics_job_status.body.status.errorResult.message}'
+
+    - done:
+        return: '${"Orderline v2 pipeline completed successfully for file: " + file_path}'
